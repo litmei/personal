@@ -3,9 +3,15 @@
 """AIME 2026 在线服务精度/性能评测脚本（支持并发，流式统计）。
 https://www.modelscope.cn/datasets/evalscope/aime26/files
 
-接口与 ``scripts/sglang/curl/curl_with_stream.py`` 保持一致：
-向 ``/generate`` 发送 ``stream=True`` 请求，从 SSE 流中累计生成文本与
-``meta_info``。每条请求记录：
+支持两种在线接口（--api）：
+
+  - generate: 原生 ``/generate``，与 ``scripts/sglang/curl/curl_with_stream.py``
+    一致，从 ``meta_info`` 读取接受长度等指标（默认）；
+  - chat: OpenAI 兼容的 ``/v1/chat/completions``，会应用模型 chat template，
+    可通过 --thinking 控制 Qwen4 的 enable_thinking（chat 模式默认 off），
+    接受长度从扩展字段 ``sglext.spec_tokens_details`` 读取。
+
+每条请求记录：
 
   - 接收长度 : ``meta_info["spec_accept_length"]``（投机解码平均接受长度，
                服务端未开启投机解码时为空）
@@ -31,6 +37,8 @@ repetition_penalty=1.0（参见 https://modelscope.cn/models/Qwen/Qwen4-35B-A3B�
     python aime2026_eval.py --num-samples 3     # 每道题独立采样 3 次
     python aime2026_eval.py --prompt-suffix ""   # 不加作答格式提示，直接发送题目
     python aime2026_eval.py --temperature 1.0 --top-p 0.95 --presence-penalty 0.0
+    python aime2026_eval.py --api chat --model qwen4-35b-a3b --thinking on
+    python aime2026_eval.py --api chat --model qwen4-35b-a3b --thinking off
 
 注意：需要安装 ``requests``。
 """
@@ -50,6 +58,9 @@ import requests
 DEFAULT_PROMPT_SUFFIX = (
     "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
 )
+
+DEFAULT_GENERATE_URL = "http://127.0.0.1:8880/generate"
+DEFAULT_CHAT_URL = "http://127.0.0.1:8880/v1/chat/completions"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -219,7 +230,11 @@ def ask_one(args, item, index, question_index, sample_index):
         "problem": problem,
         "prompt": prompt,
         "gold_answer": gold,
+        "api": args.api,
+        "model": args.model,
+        "thinking": args.thinking if args.api == "chat" else None,
         "output_text": "",
+        "reasoning_text": "",
         "pred_answer": None,
         "answer_source": None,
         "correct": False,
@@ -372,6 +387,220 @@ def ask_one(args, item, index, question_index, sample_index):
     return record
 
 
+def openai_delta_text(value):
+    """兼容 content/reasoning_content 为 str 或分段 list 的情况。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+        return "".join(parts)
+    return ""
+
+
+def build_chat_payload(args, prompt):
+    """构造 /v1/chat/completions 请求体（含 Qwen4 采样与 thinking 配置）。"""
+    payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "presence_penalty": args.presence_penalty,
+        "max_tokens": args.max_new_tokens,
+        # 以下为 SGLang / Qwen 侧的扩展参数
+        "top_k": args.top_k,
+        "min_p": args.min_p,
+        "repetition_penalty": args.repetition_penalty,
+    }
+    if args.thinking in ("on", "off"):
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": args.thinking == "on"
+        }
+    if args.return_spec_tokens_details:
+        payload["return_spec_tokens_details"] = True
+    return payload
+
+
+def ask_one_chat(args, item, index, question_index, sample_index):
+    """通过 OpenAI 兼容的 chat completions 接口发送一条请求。"""
+    problem = str(item.get("problem", "")).strip()
+    gold = item.get("answer")
+    prompt = problem + args.prompt_suffix
+
+    record = {
+        "index": index,
+        "question_index": question_index,
+        "sample_index": sample_index,
+        "id": item.get("id"),
+        "problem": problem,
+        "prompt": prompt,
+        "gold_answer": gold,
+        "api": args.api,
+        "model": args.model,
+        "thinking": args.thinking,
+        "output_text": "",
+        "reasoning_text": "",
+        "pred_answer": None,
+        "answer_source": None,
+        "correct": False,
+        "sampling_params": build_sampling_params(args),
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "accept_length": None,
+        "ttft": None,
+        "tpot": None,
+        "tps": None,
+        "elapsed": None,
+        "error": None,
+    }
+
+    payload = build_chat_payload(args, prompt)
+
+    session = requests.Session()
+    start = time.perf_counter()
+    ttft = None
+    answer_text = ""
+    reasoning_text = ""
+    last_usage = {}
+    accept_length = None
+    response = None
+
+    try:
+        response = session.post(
+            args.url,
+            headers={"Content-Type": "application/json"},
+            json=payload,
+            stream=True,
+            timeout=(args.connect_timeout, args.timeout),
+        )
+        response.raise_for_status()
+
+        for raw_line in iter_sse_lines(response):
+            line = raw_line.strip()
+            if not line or line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                line = line[len("data:") :].strip()
+            if line == "[DONE]":
+                break
+
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            if data.get("error"):
+                raise RuntimeError(f"服务端返回错误: {data['error']}")
+
+            now = time.perf_counter()
+
+            usage = data.get("usage")
+            if isinstance(usage, dict):
+                last_usage.update(usage)
+
+            # 接受率/接受长度：SGLang 扩展字段 sglext.spec_tokens_details
+            sglext = data.get("sglext")
+            if sglext is None and isinstance(data.get("metadata"), dict):
+                sglext = data["metadata"].get("sglext")
+            if isinstance(sglext, dict):
+                details = sglext.get("spec_tokens_details")
+                if isinstance(details, list):
+                    details = details[0] if details else None
+                if isinstance(details, dict):
+                    try:
+                        accept_length = float(details.get("spec_accept_length"))
+                    except (TypeError, ValueError):
+                        pass
+
+            choices = data.get("choices")
+            if not isinstance(choices, list):
+                continue
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    # 兼容服务端未按 stream 返回、直接返回 message 的情况
+                    delta = choice.get("message")
+                if not isinstance(delta, dict):
+                    continue
+
+                content_piece = openai_delta_text(delta.get("content"))
+                reasoning_piece = openai_delta_text(
+                    delta.get("reasoning_content")
+                )
+                if not reasoning_piece:
+                    reasoning_piece = openai_delta_text(delta.get("reasoning"))
+
+                if content_piece:
+                    answer_text += content_piece
+                    if ttft is None:
+                        ttft = now - start
+                if reasoning_piece:
+                    reasoning_text += reasoning_piece
+                    if ttft is None:
+                        ttft = now - start
+
+        elapsed = time.perf_counter() - start
+        prompt_tokens = int(last_usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(last_usage.get("completion_tokens", 0) or 0)
+
+        tpot = None
+        tps = None
+        if (
+            ttft is not None
+            and elapsed > ttft
+            and completion_tokens > 0
+        ):
+            decode_time = elapsed - ttft
+            tps = completion_tokens / decode_time
+            if completion_tokens > 1:
+                tpot = decode_time / (completion_tokens - 1)
+
+        pred, source = extract_answer(answer_text)
+        record.update(
+            {
+                "output_text": answer_text,
+                "reasoning_text": reasoning_text,
+                "pred_answer": pred,
+                "answer_source": source,
+                "correct": answers_equal(pred, gold),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "accept_length": accept_length,
+                "ttft": ttft,
+                "tpot": tpot,
+                "tps": tps,
+                "elapsed": elapsed,
+            }
+        )
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 保留单条失败，继续评测剩余题目
+        record["elapsed"] = time.perf_counter() - start
+        record["error"] = repr(exc)
+    finally:
+        if response is not None:
+            response.close()
+        session.close()
+
+    return record
+
+
+def run_one(args, item, index, question_index, sample_index):
+    if args.api == "chat":
+        return ask_one_chat(args, item, index, question_index, sample_index)
+    return ask_one(args, item, index, question_index, sample_index)
+
+
 # =========================
 # 统计与输出
 # =========================
@@ -465,8 +694,10 @@ def print_summary(results, num_samples=1):
 
     if all(r["accept_length"] is None for r in success):
         print(
-            "说明: 服务端未返回 meta_info.spec_accept_length，"
-            "接收长度显示为 N/A（可能未开启投机解码）。"
+            "说明: 服务端未返回 meta_info.spec_accept_length 或 "
+            "sglext.spec_tokens_details，接收长度显示为 N/A"
+            "（可能未开启投机解码，或 chat 模式未开启 "
+            "--return-spec-tokens-details）。"
         )
     print(
         "指标定义: TTFT=请求发出到首个生成 token；"
@@ -513,9 +744,37 @@ def parse_args():
         help="逐条结果输出 jsonl 路径（会被覆盖）",
     )
     parser.add_argument(
+        "--api",
+        choices=("generate", "chat"),
+        default=None,
+        help="generate=原生 /generate；chat=OpenAI 兼容 /v1/chat/completions "
+        "（支持 thinking）。未指定时：传了 --thinking on/off 则用 chat，否则用 generate",
+    )
+    parser.add_argument(
         "--url",
-        default="http://127.0.0.1:8880/generate",
-        help="服务端 /generate 地址",
+        default=None,
+        help="完整请求地址；未指定时 generate 用 "
+        f"{DEFAULT_GENERATE_URL}，chat 用 {DEFAULT_CHAT_URL}",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="chat 模式的模型名；未指定时尝试从 /v1/models 自动获取第一个",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=("auto", "on", "off"),
+        default=None,
+        help="是否开启 thinking（仅 chat 模式）："
+        "on=enable_thinking=true；off=enable_thinking=false；"
+        "auto=不传 chat_template_kwargs（使用服务端/模板默认）。"
+        "chat 模式未指定时默认 off；未指定 --api 但传了 --thinking on/off 会自动用 chat",
+    )
+    parser.add_argument(
+        "--return-spec-tokens-details",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="chat 模式请求 sglext 中的接受率/接受长度（SGLang 扩展）",
     )
     parser.add_argument("--max-new-tokens", type=int, default=3000, help="最大输出长度")
     # 默认采样参数采用 Qwen4-35B-A3B 模型卡「指令（非思考）模式」推荐配置
@@ -570,6 +829,41 @@ def parse_args():
     return parser.parse_args()
 
 
+def resolve_chat_model(args):
+    """未指定 --model 时，尝试从 OpenAI 兼容的 /v1/models 获取。"""
+    if args.model:
+        return args.model
+
+    base_url = args.url.split("?", 1)[0]
+    suffix = "/chat/completions"
+    if base_url.endswith(suffix):
+        models_url = base_url[: -len(suffix)] + "/models"
+    else:
+        models_url = base_url.rstrip("/") + "/models"
+
+    try:
+        response = requests.get(
+            models_url,
+            timeout=(args.connect_timeout, 10.0),
+        )
+        response.raise_for_status()
+        body = response.json()
+        models = body.get("data") if isinstance(body, dict) else None
+        if isinstance(models, list) and models:
+            first = models[0]
+            if isinstance(first, dict) and first.get("id"):
+                print(f"未指定 --model，自动使用服务端模型: {first['id']}")
+                return first["id"]
+    except Exception as exc:  # noqa: BLE001 - 自动发现失败时给出明确提示
+        print(f"自动查询 /v1/models 失败: {exc}", file=sys.stderr)
+
+    print(
+        "chat 模式需要通过 --model 指定模型名称（自动查询 /v1/models 未取得模型）。",
+        file=sys.stderr,
+    )
+    return None
+
+
 def report_record(record, done, total, args):
     status = "正确" if record["correct"] else "错误"
     if record["error"] is not None:
@@ -613,6 +907,29 @@ def main():
     if args.num_samples < 1:
         print("--num-samples 必须 >= 1", file=sys.stderr)
         return 2
+    if args.api is None:
+        args.api = "chat" if args.thinking is not None else "generate"
+    if args.api == "chat":
+        if args.thinking is None:
+            args.thinking = "off"
+    else:
+        if args.thinking is not None:
+            print(
+                "--thinking 仅支持 --api chat（chat completions 才会应用 "
+                "chat_template_kwargs）。",
+                file=sys.stderr,
+            )
+            return 2
+        args.thinking = "auto"
+
+    if args.url is None:
+        args.url = (
+            DEFAULT_CHAT_URL if args.api == "chat" else DEFAULT_GENERATE_URL
+        )
+    if args.api == "chat":
+        args.model = resolve_chat_model(args)
+        if not args.model:
+            return 2
 
     items = load_items(args.input, args.limit)
     if not items:
@@ -631,10 +948,15 @@ def main():
     print(f"题目文件: {args.input}")
     print(f"结果文件: {args.output}")
     print(
-        f"目标服务: {args.url} | 题目数: {len(items)} | "
-        f"每题采样: {args.num_samples} | 总请求: {total_requests} | "
-        f"concurrency={args.concurrency}"
+        f"接口: {args.api} | 目标服务: {args.url} | "
+        f"题目数: {len(items)} | 每题采样: {args.num_samples} | "
+        f"总请求: {total_requests} | concurrency={args.concurrency}"
     )
+    if args.api == "chat":
+        print(
+            f"模型: {args.model} | thinking={args.thinking} | "
+            f"return_spec_tokens_details={args.return_spec_tokens_details}"
+        )
     print(
         f"采样参数: temperature={args.temperature} | top_p={args.top_p} | "
         f"top_k={args.top_k} | min_p={args.min_p} | "
@@ -662,7 +984,7 @@ def main():
             if args.concurrency == 1:
                 for item, index, question_index, sample_index in tasks:
                     save(
-                        ask_one(
+                        run_one(
                             args, item, index, question_index, sample_index
                         )
                     )
@@ -670,7 +992,7 @@ def main():
                 executor = ThreadPoolExecutor(max_workers=args.concurrency)
                 futures = [
                     executor.submit(
-                        ask_one, args, item, index, question_index, sample_index
+                        run_one, args, item, index, question_index, sample_index
                     )
                     for item, index, question_index, sample_index in tasks
                 ]
