@@ -40,6 +40,12 @@ repetition_penalty=1.0（参见 https://modelscope.cn/models/Qwen/Qwen4-35B-A3B�
     python aime2026_eval.py --api chat --model qwen4-35b-a3b --thinking on
     python aime2026_eval.py --api chat --model qwen4-35b-a3b --thinking off
 
+qwen4 thinking 模式，并发8，跑本地下载的aime25文件，输出结果到results.txt：
+
+    python aime2026_eval.py --api chat --model qwen4-35b-a3b --thinking on -i aime25.jsonl -o results.txt \
+      -n 3 --url http://127.0.0.1:8880/v1/chat/completions --max-new-tokens 30000 --concurrency 8 \
+      --temperature 0.7 --top-p 0.8 --presence-penalty 1.5
+
 注意：需要安装 ``requests``。
 """
 
