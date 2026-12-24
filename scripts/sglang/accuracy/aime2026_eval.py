@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AIME 2026 在线服务精度/性能评测脚本（逐条发送，流式统计）。
+https://www.modelscope.cn/datasets/evalscope/aime26/files
+
+接口与 ``scripts/sglang/curl/curl_with_stream.py`` 保持一致：
+向 ``/generate`` 发送 ``stream=True`` 请求，从 SSE 流中累计生成文本与
+``meta_info``。每条请求记录：
+
+  - 接收长度 : ``meta_info["spec_accept_length"]``（投机解码平均接受长度，
+               服务端未开启投机解码时为空）
+  - TTFT     : 从发出请求到收到首个生成 token 的客户端耗时（秒）
+  - TPOT     : (总耗时 - TTFT) / (completion_tokens - 1)（秒/token）
+  - TPS      : completion_tokens / (总耗时 - TTFT)（token/秒，客户端视角）
+
+最后统计正确率，并分别输出「结果正确」与「所有结果」的上述四项平均值。
+每条请求的完整输出与指标会写入 JSONL 文件，便于复核。
+
+用法示例::
+
+    python aime2026_eval.py
+    python aime2026_eval.py --url http://127.0.0.1:8880/generate --limit 3
+    python aime2026_eval.py --prompt-suffix ""   # 不加作答格式提示，直接发送题目
+
+注意：需要安装 ``requests``。
+"""
+
+import argparse
+import json
+import re
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+
+DEFAULT_PROMPT_SUFFIX = (
+    "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
+)
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+# =========================
+# 流式响应解析
+# =========================
+def iter_sse_lines(response):
+    """把流式响应切成行，兼容 ``\\n`` 与 ``\\0`` 分隔以及跨 chunk 的 UTF-8。"""
+    buffer = b""
+
+    def iter_chunks():
+        # iter_content(chunk_size=1024) 会等待凑满 1024 字节，
+        # 小响应下要等到连接结束才返回，导致 TTFT 被严重高估；
+        # 这里优先用 read1 获取「当前已到达」的数据。
+        raw = getattr(response, "raw", None)
+        read1 = getattr(raw, "read1", None)
+        if callable(read1):
+            while True:
+                chunk = read1(1024, decode_content=True)
+                if not chunk:
+                    break
+                yield chunk
+        else:
+            for chunk in response.iter_content(chunk_size=1):
+                if chunk:
+                    yield chunk
+
+    for chunk in iter_chunks():
+        buffer += chunk
+        while True:
+            idx_n = buffer.find(b"\n")
+            idx_z = buffer.find(b"\0")
+            if idx_n == -1 and idx_z == -1:
+                break
+            if idx_z == -1 or (idx_n != -1 and idx_n < idx_z):
+                idx = idx_n
+            else:
+                idx = idx_z
+            line = buffer[:idx]
+            buffer = buffer[idx + 1 :]
+            yield line.decode("utf-8", errors="replace")
+    if buffer:
+        yield buffer.decode("utf-8", errors="replace")
+
+
+def strip_prompt(text, prompt, problem):
+    """流式文本可能是「prompt + 生成结果」的累计值，也可能只是生成结果。"""
+    if prompt and text.startswith(prompt):
+        return text[len(prompt) :]
+    if problem and text.startswith(problem):
+        return text[len(problem) :]
+    return text
+
+
+# =========================
+# 答案提取与判定
+# =========================
+def find_last_boxed(text):
+    """返回最后一个 ``\\boxed{...}`` 花括号内的内容（支持嵌套花括号）。"""
+    pos = text.rfind("\\boxed")
+    while pos != -1:
+        j = pos + len("\\boxed")
+        while j < len(text) and text[j].isspace():
+            j += 1
+        if j < len(text) and text[j] == "{":
+            depth = 0
+            for k in range(j, len(text)):
+                ch = text[k]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[j + 1 : k]
+        pos = text.rfind("\\boxed", 0, pos)
+    return None
+
+
+def normalize_number(raw):
+    """把字符串转换为 int/float，便于与标准答案比较；失败返回 None。"""
+    if raw is None:
+        return None
+    s = str(raw).strip().strip("$").strip()
+    s = s.replace(",", "").replace(" ", "")
+    s = s.rstrip(".")
+    try:
+        value = float(s)
+    except ValueError:
+        return None
+    if value.is_integer():
+        return int(value)
+    return value
+
+
+def last_number(text):
+    if text is None:
+        return None
+    cleaned = text.replace(",", "")
+    nums = re.findall(r"-?\d+(?:\.\d+)?", cleaned)
+    if not nums:
+        return None
+    return normalize_number(nums[-1])
+
+
+def extract_answer(text):
+    """从模型输出中提取最终答案，返回 (答案, 提取方式)。"""
+    if not text:
+        return None, "empty"
+
+    boxed = find_last_boxed(text)
+    if boxed is not None:
+        value = last_number(boxed)
+        if value is not None:
+            return value, "boxed"
+
+    patterns = (
+        r"(?i)final\s+answer\s*(?:is|:|=)\s*([^\n]+)",
+        r"(?i)\banswer\s*(?:is|:|=)\s*([^\n]+)",
+        r"(?:最终)?答案(?:是|为|[:：])\s*([^\n]+)",
+    )
+    for pattern in patterns:
+        matches = list(re.finditer(pattern, text))
+        if matches:
+            value = last_number(matches[-1].group(1))
+            if value is not None:
+                return value, "phrase"
+
+    return last_number(text), "last-number"
+
+
+def answers_equal(pred, gold):
+    if pred is None or gold is None:
+        return False
+    try:
+        return abs(float(pred) - float(gold)) < 1e-6
+    except (TypeError, ValueError):
+        return str(pred).strip().lower() == str(gold).strip().lower()
+
+
+# =========================
+# 单条请求
+# =========================
+def ask_one(session, args, item, index):
+    problem = str(item.get("problem", "")).strip()
+    gold = item.get("answer")
+    prompt = problem + args.prompt_suffix
+
+    record = {
+        "index": index,
+        "id": item.get("id"),
+        "problem": problem,
+        "prompt": prompt,
+        "gold_answer": gold,
+        "output_text": "",
+        "pred_answer": None,
+        "answer_source": None,
+        "correct": False,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "accept_length": None,
+        "ttft": None,
+        "tpot": None,
+        "tps": None,
+        "elapsed": None,
+        "error": None,
+    }
+
+    payload = {
+        "text": prompt,
+        "sampling_params": {
+            "temperature": args.temperature,
+            "max_new_tokens": args.max_new_tokens,
+        },
+        "stream": True,
+    }
+
+    start = time.perf_counter()
+    ttft = None
+    raw_text = ""
+    last_meta = {}
+    last_output_ids = []
+    response = None
+
+    try:
+        response = session.post(
+            args.url,
+            headers={"Content-Type": "application/json"},
+            json=payload,
+            stream=True,
+            timeout=(args.connect_timeout, args.timeout),
+        )
+        response.raise_for_status()
+
+        for raw_line in iter_sse_lines(response):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                line = line[len("data:") :].strip()
+            if line == "[DONE]":
+                break
+
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            now = time.perf_counter()
+
+            if isinstance(data.get("meta_info"), dict):
+                last_meta.update(data["meta_info"])
+            if isinstance(data.get("output_ids"), list):
+                last_output_ids = data["output_ids"]
+
+            # sglang 的流式 text 一般是累计文本，这里同时兼容增量文本
+            current = data.get("text", "")
+            if isinstance(current, list):
+                current = current[0] if current else ""
+            if current:
+                if raw_text == "":
+                    raw_text = current
+                elif current.startswith(raw_text):
+                    raw_text = current
+                elif raw_text.startswith(current):
+                    pass
+                else:
+                    raw_text += current
+
+            generated_now = strip_prompt(raw_text, prompt, problem)
+
+            prompt_tokens = last_meta.get("prompt_tokens", 0) or 0
+            completion_tokens = last_meta.get("completion_tokens", 0) or 0
+            if completion_tokens > 0:
+                generated = completion_tokens
+            elif last_output_ids:
+                generated = (
+                    len(last_output_ids) - prompt_tokens
+                    if prompt_tokens and len(last_output_ids) >= prompt_tokens
+                    else len(last_output_ids)
+                )
+            else:
+                generated = 0
+
+            has_tokens = generated > 0 or len(generated_now) > 0
+            if ttft is None and has_tokens:
+                ttft = now - start
+
+        elapsed = time.perf_counter() - start
+
+        output_text = strip_prompt(raw_text, prompt, problem)
+        prompt_tokens = int(last_meta.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(last_meta.get("completion_tokens", 0) or 0)
+        if completion_tokens <= 0 and last_output_ids:
+            completion_tokens = (
+                len(last_output_ids) - prompt_tokens
+                if prompt_tokens and len(last_output_ids) >= prompt_tokens
+                else len(last_output_ids)
+            )
+
+        accept_length = None
+        if last_meta.get("spec_accept_length") is not None:
+            try:
+                accept_length = float(last_meta["spec_accept_length"])
+            except (TypeError, ValueError):
+                accept_length = None
+
+        tpot = None
+        tps = None
+        if ttft is not None and elapsed > ttft and completion_tokens > 0:
+            decode_time = elapsed - ttft
+            tps = completion_tokens / decode_time
+            if completion_tokens > 1:
+                tpot = decode_time / (completion_tokens - 1)
+
+        pred, source = extract_answer(output_text)
+
+        record.update(
+            {
+                "output_text": output_text,
+                "pred_answer": pred,
+                "answer_source": source,
+                "correct": answers_equal(pred, gold),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "accept_length": accept_length,
+                "ttft": ttft,
+                "tpot": tpot,
+                "tps": tps,
+                "elapsed": elapsed,
+            }
+        )
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 保留单条失败，继续评测剩余题目
+        record["elapsed"] = time.perf_counter() - start
+        record["error"] = repr(exc)
+    finally:
+        if response is not None:
+            response.close()
+
+    return record
+
+
+# =========================
+# 统计与输出
+# =========================
+def average(records, key):
+    values = [
+        r[key]
+        for r in records
+        if isinstance(r.get(key), (int, float))
+    ]
+    return statistics.mean(values) if values else None
+
+
+def fmt(value, spec=".2f", empty="N/A"):
+    if value is None:
+        return empty
+    return format(value, spec)
+
+
+def print_summary(results):
+    total = len(results)
+    success = [r for r in results if r["error"] is None]
+    failed = total - len(success)
+    correct = [r for r in success if r["correct"]]
+
+    accuracy = len(correct) / total * 100 if total else 0.0
+
+    print()
+    print("=" * 78)
+    print("AIME 2026 在线服务评测汇总")
+    print("=" * 78)
+    print(
+        f"总请求: {total} | 成功: {len(success)} | 失败: {failed} | "
+        f"正确: {len(correct)} | 正确率: {accuracy:.2f}%"
+    )
+    if failed:
+        print("失败请求按错误计；指标平均值只统计成功且该指标可用的请求。")
+
+    metrics = [
+        ("接收长度", "accept_length", 1.0, "tokens", ".3f"),
+        ("TTFT", "ttft", 1000.0, "ms", ".2f"),
+        ("TPOT", "tpot", 1000.0, "ms", ".2f"),
+        ("TPS", "tps", 1.0, "tok/s", ".2f"),
+    ]
+
+    print()
+    header = f"{'指标':<12}{'结果正确时平均':>22}{'所有结果平均':>22}"
+    print(header)
+    print("-" * 78)
+    for label, key, scale, unit, spec in metrics:
+        correct_avg = average(correct, key)
+        all_avg = average(success, key)
+        correct_str = (
+            f"{fmt(correct_avg * scale, spec)} {unit}"
+            if correct_avg is not None
+            else "N/A"
+        )
+        all_str = (
+            f"{fmt(all_avg * scale, spec)} {unit}"
+            if all_avg is not None
+            else "N/A"
+        )
+        print(f"{label:<12}{correct_str:>22}{all_str:>22}")
+    print("-" * 78)
+
+    if all(r["accept_length"] is None for r in success):
+        print(
+            "说明: 服务端未返回 meta_info.spec_accept_length，"
+            "接收长度显示为 N/A（可能未开启投机解码）。"
+        )
+    print(
+        "指标定义: TTFT=请求发出到首个生成 token；"
+        "TPOT=(总耗时-TTFT)/(输出 token 数-1)；"
+        "TPS=输出 token 数/(总耗时-TTFT)。"
+    )
+    print("=" * 78)
+
+
+def load_items(path, limit):
+    items = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line_no, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path}:{line_no} JSON 解析失败: {exc}") from exc
+            if "problem" not in item:
+                raise ValueError(f"{path}:{line_no} 缺少 problem 字段")
+            items.append(item)
+    if limit and limit > 0:
+        items = items[:limit]
+    return items
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="AIME 2026 在线服务精度/性能评测（逐条流式请求）",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--input",
+        "-i",
+        default=str(SCRIPT_DIR / "aime2026.jsonl"),
+        help="题目 jsonl 路径，字段为 problem / answer / id",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        default=str(SCRIPT_DIR / "aime2026_results.jsonl"),
+        help="逐条结果输出 jsonl 路径（会被覆盖）",
+    )
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:8880/generate",
+        help="服务端 /generate 地址",
+    )
+    parser.add_argument("--max-new-tokens", type=int, default=3000, help="最大输出长度")
+    parser.add_argument("--temperature", type=float, default=0.0, help="采样温度")
+    parser.add_argument(
+        "--connect-timeout", type=float, default=5.0, help="建立连接超时（秒）"
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=600.0, help="单次读取无数据超时（秒）"
+    )
+    parser.add_argument(
+        "--prompt-suffix",
+        default=DEFAULT_PROMPT_SUFFIX,
+        help="拼在题目后的提示词；传空字符串表示直接发送原题",
+    )
+    parser.add_argument("--limit", type=int, default=0, help="只评测前 N 题（0 表示全部）")
+    parser.add_argument(
+        "--print-output", action="store_true", help="打印每条请求的生成文本"
+    )
+    parser.add_argument(
+        "--output-chars",
+        type=int,
+        default=0,
+        help="--print-output 时截断字符数（0 表示全文）",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    items = load_items(args.input, args.limit)
+    if not items:
+        print("没有可评测的题目。")
+        return 1
+
+    print(f"题目文件: {args.input}")
+    print(f"结果文件: {args.output}")
+    print(
+        f"目标服务: {args.url} | 题目数: {len(items)} | "
+        f"temperature={args.temperature} | max_new_tokens={args.max_new_tokens}"
+    )
+    print("=" * 78)
+
+    results = []
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with requests.Session() as session, open(
+        output_path, "w", encoding="utf-8"
+    ) as out:
+        try:
+            for index, item in enumerate(items, 1):
+                record = ask_one(session, args, item, index)
+                results.append(record)
+                out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                out.flush()
+
+                status = "正确" if record["correct"] else "错误"
+                if record["error"] is not None:
+                    status = "失败"
+                    error_text = record["error"]
+                    print(
+                        f"[{index:>3}/{len(items)}] id={record['id']} {status} | "
+                        f"{error_text}",
+                        flush=True,
+                    )
+                    continue
+
+                print(
+                    f"[{index:>3}/{len(items)}] id={record['id']} {status} | "
+                    f"pred={record['pred_answer']} gold={record['gold_answer']} | "
+                    f"接收长度={fmt(record['accept_length'], '.3f')} | "
+                    f"输出tokens={record['completion_tokens']} | "
+                    f"TTFT={fmt(record['ttft'] * 1000 if record['ttft'] is not None else None)}ms | "
+                    f"TPOT={fmt(record['tpot'] * 1000 if record['tpot'] is not None else None)}ms | "
+                    f"TPS={fmt(record['tps'])} | "
+                    f"耗时={fmt(record['elapsed'], '.2f')}s",
+                    flush=True,
+                )
+
+                if args.print_output:
+                    text = record["output_text"]
+                    if args.output_chars > 0:
+                        text = (
+                            text[: args.output_chars] + "..."
+                            if len(text) > args.output_chars
+                            else text
+                        )
+                    print(f"    output: {text}", flush=True)
+        except KeyboardInterrupt:
+            print("\n检测到 Ctrl+C，已停止发送，以下为已完成部分的统计。", file=sys.stderr)
+
+    print_summary(results)
+    print(f"逐条结果已写入: {output_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
