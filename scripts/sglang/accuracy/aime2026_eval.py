@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AIME 2026 在线服务精度/性能评测脚本（逐条发送，流式统计）。
+"""AIME 2026 在线服务精度/性能评测脚本（支持并发，流式统计）。
 https://www.modelscope.cn/datasets/evalscope/aime26/files
 
 接口与 ``scripts/sglang/curl/curl_with_stream.py`` 保持一致：
@@ -20,6 +20,7 @@ https://www.modelscope.cn/datasets/evalscope/aime26/files
 
     python aime2026_eval.py
     python aime2026_eval.py --url http://127.0.0.1:8880/generate --limit 3
+    python aime2026_eval.py --concurrency 8     # 并发 8 条请求
     python aime2026_eval.py --prompt-suffix ""   # 不加作答格式提示，直接发送题目
 
 注意：需要安装 ``requests``。
@@ -31,6 +32,7 @@ import re
 import statistics
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
@@ -182,7 +184,7 @@ def answers_equal(pred, gold):
 # =========================
 # 单条请求
 # =========================
-def ask_one(session, args, item, index):
+def ask_one(args, item, index):
     problem = str(item.get("problem", "")).strip()
     gold = item.get("answer")
     prompt = problem + args.prompt_suffix
@@ -216,6 +218,8 @@ def ask_one(session, args, item, index):
         "stream": True,
     }
 
+    # 每个请求独立创建 Session，保证多线程并发调用时的线程安全
+    session = requests.Session()
     start = time.perf_counter()
     ttft = None
     raw_text = ""
@@ -341,6 +345,7 @@ def ask_one(session, args, item, index):
     finally:
         if response is not None:
             response.close()
+        session.close()
 
     return record
 
@@ -443,7 +448,7 @@ def load_items(path, limit):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="AIME 2026 在线服务精度/性能评测（逐条流式请求）",
+        description="AIME 2026 在线服务精度/性能评测（支持并发流式请求）",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -478,6 +483,13 @@ def parse_args():
     )
     parser.add_argument("--limit", type=int, default=0, help="只评测前 N 题（0 表示全部）")
     parser.add_argument(
+        "--concurrency",
+        "-c",
+        type=int,
+        default=1,
+        help="并发请求数（1 表示逐条发送）",
+    )
+    parser.add_argument(
         "--print-output", action="store_true", help="打印每条请求的生成文本"
     )
     parser.add_argument(
@@ -489,8 +501,44 @@ def parse_args():
     return parser.parse_args()
 
 
+def report_record(record, done, total, args):
+    status = "正确" if record["correct"] else "错误"
+    if record["error"] is not None:
+        print(
+            f"[{done:>3}/{total}] id={record['id']} 失败 | {record['error']}",
+            flush=True,
+        )
+        return
+
+    print(
+        f"[{done:>3}/{total}] id={record['id']} {status} | "
+        f"pred={record['pred_answer']} gold={record['gold_answer']} | "
+        f"接收长度={fmt(record['accept_length'], '.3f')} | "
+        f"输出tokens={record['completion_tokens']} | "
+        f"TTFT={fmt(record['ttft'] * 1000 if record['ttft'] is not None else None)}ms | "
+        f"TPOT={fmt(record['tpot'] * 1000 if record['tpot'] is not None else None)}ms | "
+        f"TPS={fmt(record['tps'])} | "
+        f"耗时={fmt(record['elapsed'], '.2f')}s",
+        flush=True,
+    )
+
+    if args.print_output:
+        text = record["output_text"]
+        if args.output_chars > 0:
+            text = (
+                text[: args.output_chars] + "..."
+                if len(text) > args.output_chars
+                else text
+            )
+        print(f"    output: {text}", flush=True)
+
+
 def main():
     args = parse_args()
+    if args.concurrency < 1:
+        print("--concurrency 必须 >= 1", file=sys.stderr)
+        return 2
+
     items = load_items(args.input, args.limit)
     if not items:
         print("没有可评测的题目。")
@@ -500,58 +548,52 @@ def main():
     print(f"结果文件: {args.output}")
     print(
         f"目标服务: {args.url} | 题目数: {len(items)} | "
-        f"temperature={args.temperature} | max_new_tokens={args.max_new_tokens}"
+        f"concurrency={args.concurrency} | temperature={args.temperature} | "
+        f"max_new_tokens={args.max_new_tokens}"
     )
     print("=" * 78)
 
     results = []
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    executor = None
+    futures = []
 
-    with requests.Session() as session, open(
-        output_path, "w", encoding="utf-8"
-    ) as out:
+    with open(output_path, "w", encoding="utf-8") as out:
+
+        def save(record):
+            results.append(record)
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+            out.flush()
+            report_record(record, len(results), len(items), args)
+
         try:
-            for index, item in enumerate(items, 1):
-                record = ask_one(session, args, item, index)
-                results.append(record)
-                out.write(json.dumps(record, ensure_ascii=False) + "\n")
-                out.flush()
-
-                status = "正确" if record["correct"] else "错误"
-                if record["error"] is not None:
-                    status = "失败"
-                    error_text = record["error"]
-                    print(
-                        f"[{index:>3}/{len(items)}] id={record['id']} {status} | "
-                        f"{error_text}",
-                        flush=True,
-                    )
-                    continue
-
-                print(
-                    f"[{index:>3}/{len(items)}] id={record['id']} {status} | "
-                    f"pred={record['pred_answer']} gold={record['gold_answer']} | "
-                    f"接收长度={fmt(record['accept_length'], '.3f')} | "
-                    f"输出tokens={record['completion_tokens']} | "
-                    f"TTFT={fmt(record['ttft'] * 1000 if record['ttft'] is not None else None)}ms | "
-                    f"TPOT={fmt(record['tpot'] * 1000 if record['tpot'] is not None else None)}ms | "
-                    f"TPS={fmt(record['tps'])} | "
-                    f"耗时={fmt(record['elapsed'], '.2f')}s",
-                    flush=True,
-                )
-
-                if args.print_output:
-                    text = record["output_text"]
-                    if args.output_chars > 0:
-                        text = (
-                            text[: args.output_chars] + "..."
-                            if len(text) > args.output_chars
-                            else text
-                        )
-                    print(f"    output: {text}", flush=True)
+            if args.concurrency == 1:
+                for index, item in enumerate(items, 1):
+                    save(ask_one(args, item, index))
+            else:
+                executor = ThreadPoolExecutor(max_workers=args.concurrency)
+                futures = [
+                    executor.submit(ask_one, args, item, index)
+                    for index, item in enumerate(items, 1)
+                ]
+                for future in as_completed(futures):
+                    save(future.result())
         except KeyboardInterrupt:
-            print("\n检测到 Ctrl+C，已停止发送，以下为已完成部分的统计。", file=sys.stderr)
+            print(
+                "\n检测到 Ctrl+C，已取消排队请求；以下为已完成部分的统计。",
+                file=sys.stderr,
+            )
+        finally:
+            if executor is not None:
+                for future in futures:
+                    future.cancel()
+                executor.shutdown(wait=False, cancel_futures=True)
+
+    # 并发时结果按完成顺序落盘，这里按题目原始顺序重写一遍
+    with open(output_path, "w", encoding="utf-8") as out:
+        for record in sorted(results, key=lambda r: r["index"]):
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     print_summary(results)
     print(f"逐条结果已写入: {output_path}")
