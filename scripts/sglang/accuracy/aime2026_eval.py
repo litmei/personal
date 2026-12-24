@@ -14,6 +14,8 @@ https://www.modelscope.cn/datasets/evalscope/aime26/files
   - TPS      : completion_tokens / (总耗时 - TTFT)（token/秒，客户端视角）
 
 最后统计正确率，并分别输出「结果正确」与「所有结果」的上述四项平均值。
+支持每题独立采样多次（--num-samples），正确率按全部采样样本统计，
+并额外输出「任一采样正确 / 全部采样正确」的题目数。
 每条请求的完整输出与指标会写入 JSONL 文件，便于复核。
 
 默认采样参数采用 Qwen4-35B-A3B 模型卡中「指令（非思考）模式」的推荐配置：
@@ -26,6 +28,7 @@ repetition_penalty=1.0（参见 https://modelscope.cn/models/Qwen/Qwen4-35B-A3B�
     python aime2026_eval.py
     python aime2026_eval.py --url http://127.0.0.1:8880/generate --limit 3
     python aime2026_eval.py --concurrency 8     # 并发 8 条请求
+    python aime2026_eval.py --num-samples 3     # 每道题独立采样 3 次
     python aime2026_eval.py --prompt-suffix ""   # 不加作答格式提示，直接发送题目
     python aime2026_eval.py --temperature 1.0 --top-p 0.95 --presence-penalty 0.0
 
@@ -203,13 +206,15 @@ def build_sampling_params(args):
     }
 
 
-def ask_one(args, item, index):
+def ask_one(args, item, index, question_index, sample_index):
     problem = str(item.get("problem", "")).strip()
     gold = item.get("answer")
     prompt = problem + args.prompt_suffix
 
     record = {
         "index": index,
+        "question_index": question_index,
+        "sample_index": sample_index,
         "id": item.get("id"),
         "problem": problem,
         "prompt": prompt,
@@ -385,7 +390,7 @@ def fmt(value, spec=".2f", empty="N/A"):
     return format(value, spec)
 
 
-def print_summary(results):
+def print_summary(results, num_samples=1):
     total = len(results)
     success = [r for r in results if r["error"] is None]
     failed = total - len(success)
@@ -401,6 +406,33 @@ def print_summary(results):
         f"总请求: {total} | 成功: {len(success)} | 失败: {failed} | "
         f"正确: {len(correct)} | 正确率: {accuracy:.2f}%"
     )
+    if num_samples > 1:
+        groups = {}
+        for record in results:
+            question_index = record.get("question_index", record["index"])
+            groups.setdefault(question_index, []).append(record)
+        complete = [
+            records
+            for records in groups.values()
+            if len(records) == num_samples
+        ]
+        any_correct = sum(
+            1 for records in complete if any(r["correct"] for r in records)
+        )
+        all_correct = sum(
+            1 for records in complete if all(r["correct"] for r in records)
+        )
+        complete_count = len(complete)
+        any_rate = any_correct / complete_count * 100 if complete_count else 0.0
+        all_rate = all_correct / complete_count * 100 if complete_count else 0.0
+        print(
+            f"独立采样: 每题 {num_samples} 次 | 已采样题目: {len(groups)} | "
+            f"完整采样题目: {complete_count}"
+        )
+        print(
+            f"任一采样正确: {any_correct}/{complete_count} ({any_rate:.2f}%) | "
+            f"全部采样正确: {all_correct}/{complete_count} ({all_rate:.2f}%)"
+        )
     if failed:
         print("失败请求按错误计；指标平均值只统计成功且该指标可用的请求。")
 
@@ -513,6 +545,13 @@ def parse_args():
     )
     parser.add_argument("--limit", type=int, default=0, help="只评测前 N 题（0 表示全部）")
     parser.add_argument(
+        "--num-samples",
+        "-n",
+        type=int,
+        default=1,
+        help="每道题独立采样的次数（多次时每次单独发送请求）",
+    )
+    parser.add_argument(
         "--concurrency",
         "-c",
         type=int,
@@ -535,13 +574,16 @@ def report_record(record, done, total, args):
     status = "正确" if record["correct"] else "错误"
     if record["error"] is not None:
         print(
-            f"[{done:>3}/{total}] id={record['id']} 失败 | {record['error']}",
+            f"[{done:>3}/{total}] id={record['id']} "
+            f"q={record['question_index']} s={record['sample_index']} 失败 | "
+            f"{record['error']}",
             flush=True,
         )
         return
 
     print(
-        f"[{done:>3}/{total}] id={record['id']} {status} | "
+        f"[{done:>3}/{total}] id={record['id']} "
+        f"q={record['question_index']} s={record['sample_index']} {status} | "
         f"pred={record['pred_answer']} gold={record['gold_answer']} | "
         f"接收长度={fmt(record['accept_length'], '.3f')} | "
         f"输出tokens={record['completion_tokens']} | "
@@ -568,16 +610,29 @@ def main():
     if args.concurrency < 1:
         print("--concurrency 必须 >= 1", file=sys.stderr)
         return 2
+    if args.num_samples < 1:
+        print("--num-samples 必须 >= 1", file=sys.stderr)
+        return 2
 
     items = load_items(args.input, args.limit)
     if not items:
         print("没有可评测的题目。")
         return 1
 
+    # 每道题生成 num_samples 个独立请求任务
+    tasks = []
+    global_index = 0
+    for question_index, item in enumerate(items, 1):
+        for sample_index in range(1, args.num_samples + 1):
+            global_index += 1
+            tasks.append((item, global_index, question_index, sample_index))
+    total_requests = len(tasks)
+
     print(f"题目文件: {args.input}")
     print(f"结果文件: {args.output}")
     print(
         f"目标服务: {args.url} | 题目数: {len(items)} | "
+        f"每题采样: {args.num_samples} | 总请求: {total_requests} | "
         f"concurrency={args.concurrency}"
     )
     print(
@@ -601,17 +656,23 @@ def main():
             results.append(record)
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
             out.flush()
-            report_record(record, len(results), len(items), args)
+            report_record(record, len(results), total_requests, args)
 
         try:
             if args.concurrency == 1:
-                for index, item in enumerate(items, 1):
-                    save(ask_one(args, item, index))
+                for item, index, question_index, sample_index in tasks:
+                    save(
+                        ask_one(
+                            args, item, index, question_index, sample_index
+                        )
+                    )
             else:
                 executor = ThreadPoolExecutor(max_workers=args.concurrency)
                 futures = [
-                    executor.submit(ask_one, args, item, index)
-                    for index, item in enumerate(items, 1)
+                    executor.submit(
+                        ask_one, args, item, index, question_index, sample_index
+                    )
+                    for item, index, question_index, sample_index in tasks
                 ]
                 for future in as_completed(futures):
                     save(future.result())
@@ -626,12 +687,14 @@ def main():
                     future.cancel()
                 executor.shutdown(wait=False, cancel_futures=True)
 
-    # 并发时结果按完成顺序落盘，这里按题目原始顺序重写一遍
+    # 并发时结果按完成顺序落盘，这里按题目顺序、采样顺序重写一遍
     with open(output_path, "w", encoding="utf-8") as out:
-        for record in sorted(results, key=lambda r: r["index"]):
+        for record in sorted(
+            results, key=lambda r: (r["question_index"], r["sample_index"])
+        ):
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    print_summary(results)
+    print_summary(results, args.num_samples)
     print(f"逐条结果已写入: {output_path}")
     return 0
 
