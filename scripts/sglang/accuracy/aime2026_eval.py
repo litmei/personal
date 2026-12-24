@@ -16,12 +16,18 @@ https://www.modelscope.cn/datasets/evalscope/aime26/files
 最后统计正确率，并分别输出「结果正确」与「所有结果」的上述四项平均值。
 每条请求的完整输出与指标会写入 JSONL 文件，便于复核。
 
+默认采样参数采用 Qwen4-35B-A3B 模型卡中「指令（非思考）模式」的推荐配置：
+temperature=0.7、top_p=0.80、top_k=20、min_p=0.0、presence_penalty=1.5、
+repetition_penalty=1.0（参见 https://modelscope.cn/models/Qwen/Qwen4-35B-A3B）。
+可用下面的命令行参数逐项覆盖。
+
 用法示例::
 
     python aime2026_eval.py
     python aime2026_eval.py --url http://127.0.0.1:8880/generate --limit 3
     python aime2026_eval.py --concurrency 8     # 并发 8 条请求
     python aime2026_eval.py --prompt-suffix ""   # 不加作答格式提示，直接发送题目
+    python aime2026_eval.py --temperature 1.0 --top-p 0.95 --presence-penalty 0.0
 
 注意：需要安装 ``requests``。
 """
@@ -184,6 +190,19 @@ def answers_equal(pred, gold):
 # =========================
 # 单条请求
 # =========================
+def build_sampling_params(args):
+    """构造 SGLang /generate 的 sampling_params（Qwen4 推荐配置）。"""
+    return {
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
+        "min_p": args.min_p,
+        "presence_penalty": args.presence_penalty,
+        "repetition_penalty": args.repetition_penalty,
+        "max_new_tokens": args.max_new_tokens,
+    }
+
+
 def ask_one(args, item, index):
     problem = str(item.get("problem", "")).strip()
     gold = item.get("answer")
@@ -199,6 +218,7 @@ def ask_one(args, item, index):
         "pred_answer": None,
         "answer_source": None,
         "correct": False,
+        "sampling_params": build_sampling_params(args),
         "prompt_tokens": None,
         "completion_tokens": None,
         "accept_length": None,
@@ -211,10 +231,7 @@ def ask_one(args, item, index):
 
     payload = {
         "text": prompt,
-        "sampling_params": {
-            "temperature": args.temperature,
-            "max_new_tokens": args.max_new_tokens,
-        },
+        "sampling_params": build_sampling_params(args),
         "stream": True,
     }
 
@@ -469,7 +486,20 @@ def parse_args():
         help="服务端 /generate 地址",
     )
     parser.add_argument("--max-new-tokens", type=int, default=3000, help="最大输出长度")
-    parser.add_argument("--temperature", type=float, default=0.0, help="采样温度")
+    # 默认采样参数采用 Qwen4-35B-A3B 模型卡「指令（非思考）模式」推荐配置
+    parser.add_argument("--temperature", type=float, default=0.7, help="采样温度")
+    parser.add_argument("--top-p", type=float, default=0.80, help="top-p 采样阈值")
+    parser.add_argument("--top-k", type=int, default=20, help="top-k 采样数量")
+    parser.add_argument("--min-p", type=float, default=0.0, help="min-p 采样阈值")
+    parser.add_argument(
+        "--presence-penalty", type=float, default=1.5, help="presence penalty"
+    )
+    parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=1.0,
+        help="repetition penalty",
+    )
     parser.add_argument(
         "--connect-timeout", type=float, default=5.0, help="建立连接超时（秒）"
     )
@@ -548,7 +578,13 @@ def main():
     print(f"结果文件: {args.output}")
     print(
         f"目标服务: {args.url} | 题目数: {len(items)} | "
-        f"concurrency={args.concurrency} | temperature={args.temperature} | "
+        f"concurrency={args.concurrency}"
+    )
+    print(
+        f"采样参数: temperature={args.temperature} | top_p={args.top_p} | "
+        f"top_k={args.top_k} | min_p={args.min_p} | "
+        f"presence_penalty={args.presence_penalty} | "
+        f"repetition_penalty={args.repetition_penalty} | "
         f"max_new_tokens={args.max_new_tokens}"
     )
     print("=" * 78)
