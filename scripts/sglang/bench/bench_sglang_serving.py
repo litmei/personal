@@ -55,6 +55,9 @@ Differences from the in-tree benchmark
   it uses the shared GSP prefix plus an independent suffix.  One generated
   warmup prompt is reused for every warmup round, so it does not consume
   measured request prefixes.
+* ``--flush-cache`` (or ``SGLANG_IS_IN_CI=1``) flushes *before* warmup, so the
+  cache state produced by warmup (prefix cache, captured graphs) survives into
+  the measured run.
 * No SGLang imports.
 
 Examples
@@ -1522,6 +1525,13 @@ async def run_benchmark_async(
                 request_input, args, api_url, headers, pbar
             )
 
+    # Flush before warmup, not after: a later flush would wipe the prefix
+    # state that warmup just built (and any CUDA-graph/cache warmup value).
+    should_flush = args.flush_cache or env_truthy("SGLANG_IS_IN_CI")
+    if should_flush:
+        flush_headers = admin_auth_headers(args) or headers
+        flush_server_cache(base_url, args.flush_cache_timeout, flush_headers)
+
     print(f"Starting warmup with {args.warmup_requests} sequences...", flush=True)
     if args.warmup_requests > 0:
         if warmup_row is None:
@@ -1564,11 +1574,6 @@ async def run_benchmark_async(
             "Warmup skipped (warmup_requests=0). Starting main benchmark run...",
             flush=True,
         )
-
-    should_flush = args.flush_cache or env_truthy("SGLANG_IS_IN_CI")
-    if should_flush:
-        flush_headers = admin_auth_headers(args) or headers
-        flush_server_cache(base_url, args.flush_cache_timeout, flush_headers)
 
     await asyncio.sleep(1.0)
 
@@ -2121,7 +2126,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--flush-cache",
         action="store_true",
-        help="POST /flush_cache after warmup and before the measured run.",
+        help=(
+            "POST /flush_cache before warmup, so warmup's prefix/cache state "
+            "survives into the measured run. Also triggered by "
+            "SGLANG_IS_IN_CI=1."
+        ),
     )
     parser.add_argument(
         "--flush-cache-timeout",
