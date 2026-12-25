@@ -39,6 +39,13 @@ Differences from the in-tree benchmark
 * ``max_concurrent_requests`` is kept with the in-tree 1-second-bucket
   definition.  ``max_concurrent_requests_exact`` is also reported from the
   actual request start/end intervals.
+* ``--dump-path DIR`` writes one JSON file for the whole benchmark, named by
+  the benchmark start time.  Each request records every parsed SSE chunk from
+  the server (generated text, ``meta_info``, server-side ``e2e_latency`` and
+  speculative-decoding fields) next to client-side timings.  This is one file
+  per run, not one file per request.
+* ``--tokenize-prompt`` (aliases: ``--use-ids``, ``--input-ids``) sends
+  ``input_ids`` instead of text prompts.
 * No SGLang imports.
 
 Examples
@@ -59,6 +66,15 @@ Use a plain text corpus and send token ids for exact lengths::
         --corpus-path ./corpus.txt --tokenize-prompt \\
         --input-len 131072 --output-len 1024 --range-ratio 1.0 \\
         --num-prompts 4 --max-concurrency 1 --warmup-requests 0
+
+Dump the raw server chunks for one run::
+
+    python bench_sglang_serving.py \\
+        --model /path/to/model --tokenizer /path/to/model \\
+        --corpus-path ./corpus.txt --use-ids \\
+        --input-len 131072 --output-len 1024 --range-ratio 1.0 \\
+        --num-prompts 4 --max-concurrency 1 --warmup-requests 0 \\
+        --dump-path ./dumps/
 
 ``--dataset-path`` is an alias of ``--corpus-path``.  ``--random-input`` and
 ``--random-output`` are accepted abbreviations of ``--random-input-len`` and
@@ -160,6 +176,12 @@ class RequestResult:
     cached_tokens_details: Optional[Dict[str, Any]] = None
     spec_accept_length: float = 0.0
     finish_reason: Optional[str] = None
+    # Populated when --dump-path is set: every parsed SSE event, in order.
+    raw_chunks: List[Any] = field(default_factory=list)
+    final_meta_info: Optional[Dict[str, Any]] = None
+    server_e2e_latency: Optional[float] = None
+    saw_done: bool = False
+    raw_error_body: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -713,8 +735,11 @@ async def send_request(
                     async for payload_bytes in _stream_payloads(response):
                         latency = time.perf_counter() - start
                         if payload_bytes == b"[DONE]":
+                            output.saw_done = True
                             continue
                         data = _json_loads(payload_bytes)
+                        if args.dump_path:
+                            output.raw_chunks.append(data)
                         if not isinstance(data, dict):
                             continue
                         if data.get("error"):
@@ -726,6 +751,14 @@ async def send_request(
                         meta_info = data.get("meta_info")
                         if not isinstance(meta_info, dict):
                             meta_info = {}
+                        if meta_info:
+                            output.final_meta_info = meta_info
+                            server_e2e = meta_info.get("e2e_latency")
+                            if server_e2e is not None:
+                                try:
+                                    output.server_e2e_latency = float(server_e2e)
+                                except (TypeError, ValueError):
+                                    pass
                         finish_reason = meta_info.get("finish_reason")
                         if finish_reason is not None:
                             output.finish_reason = finish_reason
@@ -790,6 +823,8 @@ async def send_request(
                         output.generated_text = generated_text
                 else:
                     body = await response.text()
+                    if args.dump_path:
+                        output.raw_error_body = body
                     output.error = f"{response.reason or ''}: {body}"
                     output.latency = time.perf_counter() - start
         except Exception:
@@ -1325,6 +1360,105 @@ def build_result(
 
 
 # ---------------------------------------------------------------------------
+# Raw server-response dump
+# ---------------------------------------------------------------------------
+
+
+def build_dump_payload(
+    args: argparse.Namespace,
+    rows: List[DatasetRow],
+    outputs: List[RequestResult],
+    result: Dict[str, Any],
+    server_info: Optional[Dict[str, Any]],
+    bench_started_at: datetime,
+    bench_finished_at: datetime,
+) -> Dict[str, Any]:
+    starts = [
+        output.start_time for output in outputs if output.start_time > 0.0
+    ]
+    min_start = min(starts) if starts else 0.0
+    requests: List[Dict[str, Any]] = []
+    for index, output in enumerate(outputs):
+        row = rows[index] if index < len(rows) else None
+        final_meta_info = output.final_meta_info or {}
+        speculative = {
+            key: value
+            for key, value in final_meta_info.items()
+            if key.startswith("spec_")
+        }
+        request_entry: Dict[str, Any] = {
+            "index": index,
+            "success": output.success,
+            "error": output.error,
+            "finish_reason": output.finish_reason,
+            "prompt_len": output.prompt_len,
+            "dataset_prompt_len": row.prompt_len if row is not None else None,
+            "server_prompt_len": output.server_prompt_len,
+            "requested_output_len": row.output_len if row is not None else None,
+            "output_len": output.output_len,
+            "output_len_reported": output.output_len_reported,
+            "generated_text": output.generated_text,
+            "ttft_s": output.ttft,
+            "itl_s": output.itl,
+            "client_latency_s": output.latency,
+            "client_end_to_end_s": (
+                output.end_time - output.start_time
+                if output.start_time > 0.0 and output.end_time > 0.0
+                else None
+            ),
+            "server_e2e_latency_s": output.server_e2e_latency,
+            "start_offset_s": (
+                output.start_time - min_start
+                if output.start_time > 0.0
+                else None
+            ),
+            "end_offset_s": (
+                output.end_time - min_start
+                if output.end_time > 0.0
+                else None
+            ),
+            "spec_accept_length": output.spec_accept_length,
+            "speculative": speculative,
+            "final_meta_info": output.final_meta_info,
+            "raw_chunks": output.raw_chunks,
+            "saw_done": output.saw_done,
+            "raw_error_body": output.raw_error_body,
+        }
+        requests.append(request_entry)
+
+    return {
+        "dump_version": 1,
+        "bench_started_at": bench_started_at.isoformat(),
+        "bench_finished_at": bench_finished_at.isoformat(),
+        "input_mode": "input_ids" if args.tokenize_prompt else "text",
+        "args": vars(args),
+        "result": result,
+        "server_info": server_info,
+        "requests": requests,
+    }
+
+
+def write_dump_file(
+    dump_path: str,
+    bench_started_at: datetime,
+    payload: Dict[str, Any],
+) -> str:
+    if os.path.exists(dump_path) and not os.path.isdir(dump_path):
+        raise NotADirectoryError(f"dump path is not a directory: {dump_path}")
+    os.makedirs(dump_path, exist_ok=True)
+    base_name = bench_started_at.strftime("%Y%m%d_%H%M%S")
+    candidate = os.path.join(dump_path, f"{base_name}.json")
+    suffix = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(dump_path, f"{base_name}_{suffix}.json")
+        suffix += 1
+    with open(candidate, "w", encoding="utf-8") as file:
+        json.dump(payload, file, ensure_ascii=False, indent=2)
+        file.write("\n")
+    return candidate
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1452,10 +1586,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
         "--tokenize-prompt",
+        "--use-ids",
+        "--input-ids",
+        dest="tokenize_prompt",
         action="store_true",
         help=(
             "Send input_ids instead of decoded text. Gives exact prompt lengths "
-            "and skips special-token reservation."
+            "and skips special-token reservation. Aliases: --use-ids, --input-ids."
         ),
     )
 
@@ -1540,6 +1677,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Include per-request details in the JSONL result.",
     )
     parser.add_argument(
+        "--dump-path",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory for one raw server-response dump per benchmark run. "
+            "The JSON file is named by the benchmark start time and contains "
+            "every SSE chunk (generated text, meta_info, server e2e_latency, "
+            "speculative-decoding fields) plus client timing."
+        ),
+    )
+    parser.add_argument(
         "--cache-report",
         action="store_true",
         help="Collect cached_tokens from meta_info and print a cache report.",
@@ -1584,6 +1732,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     random.seed(args.seed)
     np.random.seed(args.seed)
     print(f"benchmark_args={args}", flush=True)
+
+    if args.dump_path:
+        if os.path.exists(args.dump_path) and not os.path.isdir(args.dump_path):
+            print(
+                f"--dump-path is not a directory: {args.dump_path}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            os.makedirs(args.dump_path, exist_ok=True)
+        except Exception as error:
+            print(
+                f"Failed to create dump directory {args.dump_path}: {error}",
+                file=sys.stderr,
+            )
+            return 1
 
     headers = get_auth_headers(args)
     base_url = resolve_base_url(args)
@@ -1659,6 +1823,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Failed to build dataset: {error}", file=sys.stderr)
         return 1
 
+    bench_started_at = datetime.now().astimezone()
     try:
         outputs, duration = asyncio.run(
             run_benchmark_async(
@@ -1673,6 +1838,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as error:
         print(f"Benchmark failed: {error}", file=sys.stderr)
         return 1
+    bench_finished_at = datetime.now().astimezone()
 
     server_info = get_server_info(base_url, headers)
     accept_length = server_accept_length(server_info)
@@ -1727,6 +1893,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     print(f"\nResult written to {output_file_name}", flush=True)
+
+    if args.dump_path:
+        dump_payload = build_dump_payload(
+            args,
+            rows,
+            outputs,
+            result,
+            server_info,
+            bench_started_at,
+            bench_finished_at,
+        )
+        try:
+            dump_file = write_dump_file(
+                args.dump_path,
+                bench_started_at,
+                dump_payload,
+            )
+        except Exception as error:
+            print(
+                f"Failed to write raw dump under {args.dump_path}: {error}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Raw dump written to {dump_file}", flush=True)
+
     return 0
 
 
