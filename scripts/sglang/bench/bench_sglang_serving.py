@@ -46,6 +46,15 @@ Differences from the in-tree benchmark
   per run, not one file per request.
 * ``--tokenize-prompt`` (aliases: ``--use-ids``, ``--input-ids``) sends
   ``input_ids`` instead of text prompts.
+* ``--gsp-ratio R`` enables simple generated-shared-prefix mode.  The shared
+  prefix is ``floor(--input-len * R)`` tokens, all requests reuse it, and the
+  remaining input tokens are a different corpus suffix per request.  Use
+  ``--use-ids`` when the shared prefix must be exact at the token-id level.
+* Warmup never reuses a measured prompt.  Without GSP it uses a separately
+  generated prompt whose prefix differs from every measured prompt; with GSP
+  it uses the shared GSP prefix plus an independent suffix.  One generated
+  warmup prompt is reused for every warmup round, so it does not consume
+  measured request prefixes.
 * No SGLang imports.
 
 Examples
@@ -75,6 +84,14 @@ Dump the raw server chunks for one run::
         --input-len 131072 --output-len 1024 --range-ratio 1.0 \\
         --num-prompts 4 --max-concurrency 1 --warmup-requests 0 \\
         --dump-path ./dumps/
+
+Share 90% of a 16384-token prompt as a common prefix::
+
+    python bench_sglang_serving.py \\
+        --model /path/to/model --tokenizer /path/to/model \\
+        --corpus-path ./corpus.txt --use-ids \\
+        --gsp-ratio 0.9 --input-len 16384 --output-len 1024 \\
+        --num-prompts 4 --max-concurrency 1 --warmup-requests 0
 
 ``--dataset-path`` is an alias of ``--corpus-path``.  ``--random-input`` and
 ``--random-output`` are accepted abbreviations of ``--random-input-len`` and
@@ -538,9 +555,331 @@ def compute_random_lens(full_len: int, range_ratio: float, num: int) -> List[int
     return np.random.randint(low, full_len + 1, size=num).tolist()
 
 
+def build_token_pool(
+    args: argparse.Namespace,
+    tokenizer,
+    corpus: Dict[str, Any],
+    special_ids: set,
+    needed_tokens: int,
+    label: str = "Corpus",
+) -> List[int]:
+    """Build a token stream from the corpus for generated/warmup prompts."""
+    if corpus["kind"] == "text":
+        pool = encode_without_special(tokenizer, corpus["text"], special_ids)
+        if not pool:
+            raise ValueError("Corpus produced no tokens after tokenization")
+        print(f"{label}: {len(pool)} tokens from {corpus['path']}", flush=True)
+        return pool
+
+    documents = corpus["documents"]
+    rng = random.Random(args.seed)
+    order = list(range(len(documents)))
+    rng.shuffle(order)
+    pool: List[int] = []
+    used_documents = 0
+    for index in order:
+        if len(pool) >= needed_tokens:
+            break
+        ids = encode_without_special(tokenizer, documents[index], special_ids)
+        if ids:
+            pool.extend(ids)
+            used_documents += 1
+    if not pool:
+        raise ValueError("Corpus documents produced no tokens")
+    print(
+        f"{label}: {len(pool)} tokens from {used_documents} documents "
+        f"(needed {needed_tokens})",
+        flush=True,
+    )
+    return pool
+
+
+def make_gsp_prompt_text(
+    tokenizer,
+    prefix_ids: List[int],
+    suffix_source: List[int],
+    start: int,
+    budget: int,
+) -> Tuple[str, int]:
+    """Decode one GSP prompt and calibrate only its suffix to ``budget`` tokens."""
+    prefix_len = len(prefix_ids)
+    suffix_len = max(1, budget - prefix_len)
+    text = ""
+    actual = 0
+    for _ in range(8):
+        suffix_ids = _sample_ids_window(suffix_source, start, suffix_len)
+        text = tokenizer.decode(prefix_ids + suffix_ids)
+        actual = len(tokenizer.encode(text, add_special_tokens=False))
+        if actual == budget:
+            break
+        suffix_len = max(1, suffix_len + (budget - actual))
+    return text, actual
+
+
+def prompt_signature(prompt: Any) -> Tuple[str, int]:
+    if isinstance(prompt, list):
+        return ("ids", hash(tuple(prompt)))
+    return ("text", hash(prompt))
+
+
+def prompt_prefix_tokens(
+    prompt: Any, tokenizer, limit: int = 16
+) -> Tuple[int, ...]:
+    """First ``limit`` token ids of a constructed prompt, cheaply.
+
+    A text prompt can be hundreds of thousands of tokens; encoding only a
+    bounded character prefix is enough to compare the first few tokens used
+    for radix-cache sharing.
+    """
+    if isinstance(prompt, list):
+        return tuple(int(token_id) for token_id in prompt[:limit])
+    if not prompt:
+        return ()
+    ids = tokenizer.encode(prompt[:4096], add_special_tokens=False)
+    return tuple(int(token_id) for token_id in ids[:limit])
+
+
+def build_independent_window_row(
+    args: argparse.Namespace,
+    tokenizer,
+    pool: List[int],
+    budget: int,
+    output_len: int,
+    measured_rows: List[DatasetRow],
+    measured_starts: Optional[List[int]] = None,
+) -> DatasetRow:
+    """Build a warmup prompt whose prefix is different from every measured one."""
+    rng = random.Random(args.seed + 0x5EED)
+    measured_signatures = {
+        prompt_signature(row.prompt) for row in measured_rows
+    }
+    measured_prefixes = {
+        prompt_prefix_tokens(row.prompt, tokenizer)
+        for row in measured_rows
+    }
+    used_starts = set(measured_starts or ())
+
+    def build(start: int) -> Tuple[Any, int]:
+        if args.tokenize_prompt:
+            prompt = _base_prompt_ids(pool, budget, "window", start)
+            return prompt, len(prompt)
+        return make_prompt_text(
+            tokenizer, pool, budget, "window", start
+        )
+
+    def acceptable(start: int, prompt: Any) -> bool:
+        if start in used_starts:
+            return False
+        if prompt_signature(prompt) in measured_signatures:
+            return False
+        if (
+            measured_prefixes
+            and prompt_prefix_tokens(prompt, tokenizer)
+            in measured_prefixes
+        ):
+            return False
+        return True
+
+    for _ in range(32):
+        start = rng.randrange(len(pool))
+        prompt, prompt_len = build(start)
+        if acceptable(start, prompt):
+            return DatasetRow(prompt, prompt_len, output_len)
+
+    # Fallback: scan a bounded set of starts.
+    for start in range(min(len(pool), 4096)):
+        if start in used_starts:
+            continue
+        prompt, prompt_len = build(start)
+        if acceptable(start, prompt):
+            return DatasetRow(prompt, prompt_len, output_len)
+
+    print(
+        "WARNING: could not generate a warmup prompt with a prefix different "
+        "from all measured prompts; using a fallback prompt.",
+        flush=True,
+    )
+    start = 0 if 0 not in used_starts else (1 % len(pool))
+    prompt, prompt_len = build(start)
+    return DatasetRow(prompt, prompt_len, output_len)
+
+
+def build_gsp_warmup_row(
+    args: argparse.Namespace,
+    tokenizer,
+    pool: List[int],
+    prefix_ids: List[int],
+    budget: int,
+    output_len: int,
+    measured_starts: List[int],
+    used_suffix_hashes: set,
+) -> DatasetRow:
+    """GSP warmup: the shared GSP prefix plus an independent suffix."""
+    rng = random.Random(args.seed + 0x5EED + 1)
+    suffix_len = max(1, budget - len(prefix_ids))
+    compare_len = max(1, min(16, suffix_len))
+    used_starts = set(measured_starts)
+    measured_suffix_prefixes = {
+        tuple(_sample_ids_window(pool, start, compare_len))
+        for start in measured_starts
+    }
+
+    def build(start: int) -> Tuple[Any, int]:
+        if args.tokenize_prompt:
+            prompt = prefix_ids + _sample_ids_window(pool, start, suffix_len)
+            return prompt, len(prompt)
+        return make_gsp_prompt_text(
+            tokenizer, prefix_ids, pool, start, budget
+        )
+
+    def acceptable(start: int) -> bool:
+        if start in used_starts:
+            return False
+        suffix_prefix = tuple(
+            _sample_ids_window(pool, start, compare_len)
+        )
+        if suffix_prefix in measured_suffix_prefixes:
+            return False
+        suffix_signature = hash(
+            tuple(_sample_ids_window(pool, start, suffix_len))
+        )
+        if suffix_signature in used_suffix_hashes:
+            return False
+        return True
+
+    for _ in range(32):
+        start = rng.randrange(len(pool))
+        if not acceptable(start):
+            continue
+        prompt, prompt_len = build(start)
+        return DatasetRow(prompt, prompt_len, output_len)
+
+    print(
+        "WARNING: could not generate a GSP warmup suffix different from every "
+        "measured suffix; using a fallback suffix.",
+        flush=True,
+    )
+    start = rng.randrange(len(pool))
+    prompt, prompt_len = build(start)
+    return DatasetRow(prompt, prompt_len, output_len)
+
+
+def build_gsp_dataset(
+    args: argparse.Namespace,
+    tokenizer,
+    corpus: Dict[str, Any],
+    special_ids: set,
+    budgets: List[int],
+    output_lens: List[int],
+    prefix_len: int,
+) -> Tuple[List[DatasetRow], Optional[DatasetRow]]:
+    needed = max(budgets)
+    pool = build_token_pool(
+        args, tokenizer, corpus, special_ids, needed, label="GSP corpus"
+    )
+    if len(pool) < needed:
+        print(
+            f"WARNING: GSP corpus has {len(pool)} tokens but the largest prompt "
+            f"needs {needed}; suffix windows will wrap around the corpus.",
+            flush=True,
+        )
+
+    prefix_ids = (
+        _sample_ids_window(pool, 0, prefix_len) if prefix_len > 0 else []
+    )
+    nominal_suffix_lens = [
+        max(1, budget - prefix_len) for budget in budgets
+    ]
+    print(
+        f"GSP: suffix length range "
+        f"[{min(nominal_suffix_lens)}, {max(nominal_suffix_lens)}] tokens",
+        flush=True,
+    )
+    # A separate RNG keeps suffix starts independent of document shuffling.
+    rng = random.Random(args.seed + 1)
+    if len(pool) >= args.num_prompts:
+        base_starts = rng.sample(range(len(pool)), args.num_prompts)
+    else:
+        base_starts = [
+            rng.randrange(len(pool)) for _ in range(args.num_prompts)
+        ]
+
+    # Best effort: avoid giving two requests the same suffix window.  A
+    # periodic/very small corpus may still force duplicates; in that case the
+    # run proceeds and prints a warning.
+    starts: List[int] = []
+    used_suffix_hashes = set()
+    duplicate_suffixes = 0
+    max_attempts = min(len(pool), 32)
+    for index, base_start in enumerate(base_starts):
+        suffix_len = max(1, budgets[index] - prefix_len)
+        chosen_start = base_start
+        for attempt in range(max_attempts):
+            candidate = (base_start + attempt) % len(pool)
+            signature = hash(
+                tuple(_sample_ids_window(pool, candidate, suffix_len))
+            )
+            if signature not in used_suffix_hashes:
+                used_suffix_hashes.add(signature)
+                chosen_start = candidate
+                break
+        else:
+            signature = hash(
+                tuple(_sample_ids_window(pool, base_start, suffix_len))
+            )
+            used_suffix_hashes.add(signature)
+            duplicate_suffixes += 1
+        starts.append(chosen_start)
+    if duplicate_suffixes:
+        print(
+            f"WARNING: could not create a unique suffix for "
+            f"{duplicate_suffixes} GSP prompt(s) from this corpus.",
+            flush=True,
+        )
+
+    rows: List[DatasetRow] = []
+    for index, budget in enumerate(budgets):
+        suffix_len = max(1, budget - prefix_len)
+        if args.tokenize_prompt:
+            suffix_ids = _sample_ids_window(
+                pool, starts[index], suffix_len
+            )
+            prompt: Any = prefix_ids + suffix_ids
+            prompt_len = len(prompt)
+        else:
+            prompt, prompt_len = make_gsp_prompt_text(
+                tokenizer,
+                prefix_ids,
+                pool,
+                starts[index],
+                budget,
+            )
+            if prompt_len != budget:
+                print(
+                    f"WARNING: GSP prompt {index}: wanted {budget} tokens "
+                    f"without specials, got {prompt_len}",
+                    flush=True,
+                )
+        rows.append(DatasetRow(prompt, prompt_len, output_lens[index]))
+
+    warmup_row = None
+    if args.warmup_requests > 0:
+        warmup_row = build_gsp_warmup_row(
+            args,
+            tokenizer,
+            pool,
+            prefix_ids,
+            rows[0].prompt_len,
+            rows[0].output_len,
+            starts,
+            used_suffix_hashes,
+        )
+    return rows, warmup_row
+
+
 def build_dataset(
     args: argparse.Namespace, tokenizer
-) -> Tuple[List[DatasetRow], int]:
+) -> Tuple[List[DatasetRow], int, int, Optional[DatasetRow]]:
     input_lens = compute_random_lens(args.input_len, args.range_ratio, args.num_prompts)
     output_lens = compute_random_lens(
         args.output_len, args.range_ratio, args.num_prompts
@@ -555,11 +894,50 @@ def build_dataset(
         # default add_special_tokens=True, so reserve room for those tokens.
         budgets = [max(1, value - num_special) for value in input_lens]
 
+    gsp_ratio = args.gsp_ratio or 0.0
+    gsp_prefix_len = (
+        int(args.input_len * gsp_ratio) if gsp_ratio > 0 else 0
+    )
+    if gsp_ratio > 0 and gsp_prefix_len == 0:
+        print(
+            "WARNING: --gsp-ratio is too small to produce a non-zero shared "
+            "prefix; GSP is disabled for this run.",
+            flush=True,
+        )
+    if gsp_prefix_len > 0:
+        adjusted: List[int] = []
+        for index, budget in enumerate(budgets):
+            if budget <= gsp_prefix_len:
+                budgets[index] = gsp_prefix_len + 1
+                adjusted.append(index)
+        if adjusted:
+            print(
+                f"WARNING: GSP shared prefix is {gsp_prefix_len} tokens, which "
+                f"leaves no suffix for request(s) {adjusted}; their content "
+                f"budget was raised to {gsp_prefix_len + 1} tokens.",
+                flush=True,
+            )
+
     corpus = load_corpus(args)
     special_ids = tokenizer_special_ids(tokenizer)
     rows: List[DatasetRow] = []
+    warmup_row: Optional[DatasetRow] = None
 
-    if corpus["kind"] == "documents":
+    if gsp_prefix_len > 0:
+        print(
+            f"GSP: ratio={gsp_ratio:g}, shared_prefix_len={gsp_prefix_len} tokens",
+            flush=True,
+        )
+        rows, warmup_row = build_gsp_dataset(
+            args,
+            tokenizer,
+            corpus,
+            special_ids,
+            budgets,
+            output_lens,
+            gsp_prefix_len,
+        )
+    elif corpus["kind"] == "documents":
         documents = corpus["documents"]
         if args.num_prompts > len(documents):
             print(
@@ -595,6 +973,24 @@ def build_dataset(
                         flush=True,
                     )
             rows.append(DatasetRow(prompt, prompt_len, output_lens[index]))
+        if args.warmup_requests > 0:
+            warmup_budget = rows[0].prompt_len
+            warmup_pool = build_token_pool(
+                args,
+                tokenizer,
+                corpus,
+                special_ids,
+                warmup_budget,
+                label="Warmup corpus",
+            )
+            warmup_row = build_independent_window_row(
+                args,
+                tokenizer,
+                warmup_pool,
+                warmup_budget,
+                rows[0].output_len,
+                rows,
+            )
     else:
         corpus_ids = encode_without_special(tokenizer, corpus["text"], special_ids)
         if not corpus_ids:
@@ -632,6 +1028,16 @@ def build_dataset(
                         flush=True,
                     )
             rows.append(DatasetRow(prompt, prompt_len, output_lens[index]))
+        if args.warmup_requests > 0:
+            warmup_row = build_independent_window_row(
+                args,
+                tokenizer,
+                corpus_ids,
+                rows[0].prompt_len,
+                rows[0].output_len,
+                rows,
+                starts,
+            )
 
     print(
         f"#Input tokens: {sum(row.prompt_len for row in rows)} "
@@ -639,7 +1045,7 @@ def build_dataset(
         flush=True,
     )
     print(f"#Output tokens: {sum(row.output_len for row in rows)}", flush=True)
-    return rows, num_special
+    return rows, num_special, gsp_prefix_len, warmup_row
 
 
 # ---------------------------------------------------------------------------
@@ -1096,6 +1502,7 @@ def calculate_cache_report(outputs: List[RequestResult]) -> Dict[str, Any]:
 async def run_benchmark_async(
     args: argparse.Namespace,
     rows: List[DatasetRow],
+    warmup_row: Optional[DatasetRow],
     api_url: str,
     base_url: str,
     headers: Dict[str, str],
@@ -1117,11 +1524,26 @@ async def run_benchmark_async(
 
     print(f"Starting warmup with {args.warmup_requests} sequences...", flush=True)
     if args.warmup_requests > 0:
-        first = rows[0]
+        if warmup_row is None:
+            raise RuntimeError(
+                "Warmup was requested but no dedicated warmup prompt was generated"
+            )
+        if args.gsp_ratio:
+            print(
+                "Warmup uses the GSP shared prefix plus an independently "
+                "generated suffix.",
+                flush=True,
+            )
+        else:
+            print(
+                "Warmup uses an independently generated prompt; measured "
+                "prompts are not reused.",
+                flush=True,
+            )
         warm_request = RequestInput(
-            prompt=first.prompt,
-            prompt_len=first.prompt_len,
-            output_len=min(first.output_len, 32),
+            prompt=warmup_row.prompt,
+            prompt_len=warmup_row.prompt_len,
+            output_len=min(warmup_row.output_len, 32),
             extra_body=extra_request_body,
         )
         warmup_tasks = [
@@ -1278,6 +1700,7 @@ def build_result(
     accept_length: Optional[float],
     cache_report: Optional[Dict[str, Any]],
     num_special: int,
+    gsp_prefix_len: int,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     result: Dict[str, Any] = {
         "tag": args.tag,
@@ -1292,6 +1715,8 @@ def build_result(
         "num_prompts": args.num_prompts,
         "tokenize_prompt": args.tokenize_prompt,
         "num_special_tokens": num_special,
+        "gsp_ratio": args.gsp_ratio,
+        "gsp_prefix_len": gsp_prefix_len,
         "warmup_requests": args.warmup_requests,
         "server_info": server_info,
         "duration": duration,
@@ -1431,6 +1856,8 @@ def build_dump_payload(
         "bench_started_at": bench_started_at.isoformat(),
         "bench_finished_at": bench_finished_at.isoformat(),
         "input_mode": "input_ids" if args.tokenize_prompt else "text",
+        "gsp_ratio": args.gsp_ratio,
+        "gsp_prefix_len": result.get("gsp_prefix_len"),
         "args": vars(args),
         "result": result,
         "server_info": server_info,
@@ -1483,6 +1910,20 @@ def _parse_range_ratio(value: str) -> float:
     return ratio
 
 
+def _parse_gsp_ratio(value: str) -> float:
+    try:
+        ratio = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f"expected a number in [0, 1), got {value!r}"
+        ) from error
+    if not 0 <= ratio < 1:
+        raise argparse.ArgumentTypeError(
+            f"expected a number in [0, 1), got {value!r}"
+        )
+    return ratio
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -1507,8 +1948,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--dataset-name",
         default="random",
-        choices=["random", "corpus"],
-        help="Accepted for compatibility; prompts always come from --corpus-path.",
+        choices=["random", "corpus", "generated-shared-prefix", "gsp"],
+        help=(
+            "Accepted for compatibility; prompts always come from --corpus-path. "
+            "'generated-shared-prefix'/'gsp' are aliases that require --gsp-ratio."
+        ),
     )
     parser.add_argument(
         "--model",
@@ -1583,6 +2027,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "The in-tree benchmark defaults to 0.0."
         ),
     )
+    parser.add_argument(
+        "--gsp-ratio",
+        type=_parse_gsp_ratio,
+        default=None,
+        help=(
+            "Enable simple generated-shared-prefix mode. The shared prefix is "
+            "floor(--input-len * gsp-ratio) tokens; every request uses that "
+            "same prefix and a different suffix from the corpus. Must be in "
+            "[0, 1). 0 disables GSP."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
         "--tokenize-prompt",
@@ -1613,7 +2068,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--warmup-requests",
         type=int,
         default=1,
-        help="Unmeasured warmup requests; uses the first prompt and max 32 output tokens.",
+        help=(
+            "Unmeasured warmup requests. Uses one dedicated generated prompt "
+            "(never a measured prompt) and max 32 output tokens. With "
+            "--gsp-ratio the warmup prompt is the GSP shared prefix plus an "
+            "independent suffix; the same warmup prompt is reused for all "
+            "warmup rounds."
+        ),
     )
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
     parser.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling top_p.")
@@ -1717,6 +2178,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         parser.error("--flush-cache-timeout must be > 0")
     if args.top_logprobs_num < 0:
         parser.error("--top-logprobs-num must be >= 0")
+    if args.dataset_name in ("generated-shared-prefix", "gsp") and (
+        args.gsp_ratio is None or args.gsp_ratio <= 0
+    ):
+        parser.error(
+            "--dataset-name generated-shared-prefix/gsp requires "
+            "--gsp-ratio in (0, 1)"
+        )
     if args.apply_chat_template:
         print(
             "WARNING: --apply-chat-template is ignored; this benchmark builds "
@@ -1818,7 +2286,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
 
     try:
-        rows, num_special = build_dataset(args, tokenizer)
+        rows, num_special, gsp_prefix_len, warmup_row = build_dataset(
+            args, tokenizer
+        )
     except Exception as error:
         print(f"Failed to build dataset: {error}", file=sys.stderr)
         return 1
@@ -1829,6 +2299,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             run_benchmark_async(
                 args,
                 rows,
+                warmup_row,
                 api_url,
                 base_url,
                 headers,
@@ -1873,6 +2344,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         accept_length,
         cache_report,
         num_special,
+        gsp_prefix_len,
     )
 
     if args.output_file:
