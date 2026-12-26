@@ -44,6 +44,13 @@ Differences from the in-tree benchmark
   the server (generated text, ``meta_info``, server-side ``e2e_latency`` and
   speculative-decoding fields) next to client-side timings.  This is one file
   per run, not one file per request.
+* Generated inputs (measured prompts + warmup prompt) are cached under
+  ``--input-cache-dir`` (default ``./temp``).  The filename encodes the input
+  length, output length, number of prompts, seed, GSP/range ratios, tokenize
+  mode, warmup count, corpus name and a hash of the full generation config
+  (including corpus content and tokenizer).  A cache hit skips prompt
+  generation; a miss generates and writes the cache.  Use
+  ``--refresh-input-cache`` to regenerate or ``--no-input-cache`` to disable.
 * ``--tokenize-prompt`` (aliases: ``--use-ids``, ``--input-ids``) sends
   ``input_ids`` instead of text prompts.
 * ``--gsp-ratio R`` enables simple generated-shared-prefix mode.  The shared
@@ -109,6 +116,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -134,6 +142,7 @@ import numpy as np
 BENCH_AIOHTTP_TIMEOUT_SECONDS = 6 * 60 * 60
 BENCH_AIOHTTP_READ_BUFSIZE_BYTES = 10 * 1024**2
 DEFAULT_PORT = 30000
+DATASET_CACHE_VERSION = 1
 
 # Used only when --corpus-path/--dataset-path is omitted.  A real corpus file
 # is strongly preferred: wrapping a short corpus makes every long prompt a
@@ -1048,6 +1057,251 @@ def build_dataset(
         flush=True,
     )
     print(f"#Output tokens: {sum(row.output_len for row in rows)}", flush=True)
+    return rows, num_special, gsp_prefix_len, warmup_row
+
+
+def _corpus_sha256(args: argparse.Namespace) -> str:
+    """Hash the effective corpus content so changed corpora never reuse a cache."""
+    digest = hashlib.sha256()
+    if args.corpus_path:
+        with open(args.corpus_path, "rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+    else:
+        digest.update(BUILTIN_CORPUS.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _safe_filename_part(value: str, fallback: str = "corpus") -> str:
+    cleaned = "".join(
+        char if (char.isalnum() or char in "-_.") else "_" for char in value
+    )
+    cleaned = cleaned.strip("._")
+    return (cleaned or fallback)[:24]
+
+
+def input_cache_location(
+    args: argparse.Namespace, tokenizer_id: str
+) -> Tuple[Path, Dict[str, Any], str]:
+    """Return (cache file path, config dict, config fingerprint)."""
+    config: Dict[str, Any] = {
+        "cache_version": DATASET_CACHE_VERSION,
+        "dataset_name": args.dataset_name,
+        "corpus_path": (
+            str(Path(args.corpus_path).resolve())
+            if args.corpus_path
+            else "<built-in>"
+        ),
+        "corpus_sha256": _corpus_sha256(args),
+        "tokenizer_id": str(tokenizer_id),
+        "input_len": args.input_len,
+        "output_len": args.output_len,
+        "range_ratio": float(args.range_ratio),
+        "gsp_ratio": float(args.gsp_ratio) if args.gsp_ratio else 0.0,
+        "num_prompts": args.num_prompts,
+        "seed": args.seed,
+        "tokenize_prompt": bool(args.tokenize_prompt),
+        "warmup_requests": args.warmup_requests,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            config, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+
+    corpus_tag = (
+        _safe_filename_part(Path(args.corpus_path).stem)
+        if args.corpus_path
+        else "builtin"
+    )
+    gsp_tag = (
+        f"gsp{float(args.gsp_ratio):g}" if args.gsp_ratio else "nogsp"
+    )
+    filename = (
+        f"bench_input_{corpus_tag}"
+        f"_in{args.input_len}_out{args.output_len}"
+        f"_n{args.num_prompts}_seed{args.seed}"
+        f"_{gsp_tag}_range{float(args.range_ratio):g}"
+        f"_tok{int(bool(args.tokenize_prompt))}"
+        f"_warm{args.warmup_requests}"
+        f"_{fingerprint[:12]}.json"
+    )
+    return Path(args.input_cache_dir) / filename, config, fingerprint
+
+
+def _cache_row(row: DatasetRow) -> Dict[str, Any]:
+    return {
+        "prompt": row.prompt,
+        "prompt_len": int(row.prompt_len),
+        "output_len": int(row.output_len),
+    }
+
+
+def _row_from_cache(data: Any, tokenize_prompt: bool) -> DatasetRow:
+    if not isinstance(data, dict):
+        raise ValueError("row is not an object")
+    prompt = data.get("prompt")
+    if tokenize_prompt:
+        if not isinstance(prompt, list) or not prompt:
+            raise ValueError("tokenized prompt is not a non-empty list")
+    elif not isinstance(prompt, str):
+        raise ValueError("text prompt is not a string")
+    return DatasetRow(
+        prompt=prompt,
+        prompt_len=int(data["prompt_len"]),
+        output_len=int(data["output_len"]),
+    )
+
+
+def load_cached_dataset(
+    cache_path: Path,
+    args: argparse.Namespace,
+    fingerprint: str,
+) -> Optional[Tuple[List[DatasetRow], int, int, Optional[DatasetRow]]]:
+    try:
+        with open(cache_path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        if not isinstance(data, dict):
+            raise ValueError("top-level JSON value is not an object")
+        if data.get("format_version") != DATASET_CACHE_VERSION:
+            raise ValueError(
+                f"format_version={data.get('format_version')!r} "
+                f"(expected {DATASET_CACHE_VERSION})"
+            )
+        if data.get("cache_key") != fingerprint:
+            raise ValueError("cache_key does not match current arguments")
+
+        raw_rows = data.get("rows")
+        if not isinstance(raw_rows, list):
+            raise ValueError("rows is not a list")
+        if len(raw_rows) != args.num_prompts:
+            raise ValueError(
+                f"row count {len(raw_rows)} != --num-prompts {args.num_prompts}"
+            )
+        rows = [
+            _row_from_cache(row, args.tokenize_prompt)
+            for row in raw_rows
+        ]
+
+        raw_warmup = data.get("warmup_row")
+        if raw_warmup is None:
+            warmup_row = None
+        else:
+            warmup_row = _row_from_cache(raw_warmup, args.tokenize_prompt)
+        if args.warmup_requests > 0 and warmup_row is None:
+            raise ValueError("warmup_row is missing")
+
+        return (
+            rows,
+            int(data["num_special"]),
+            int(data["gsp_prefix_len"]),
+            warmup_row,
+        )
+    except Exception as error:
+        print(
+            f"WARNING: ignoring invalid input cache {cache_path}: {error}",
+            flush=True,
+        )
+        return None
+
+
+def save_cached_dataset(
+    cache_path: Path,
+    config: Dict[str, Any],
+    fingerprint: str,
+    rows: List[DatasetRow],
+    num_special: int,
+    gsp_prefix_len: int,
+    warmup_row: Optional[DatasetRow],
+) -> None:
+    payload = {
+        "format_version": DATASET_CACHE_VERSION,
+        "cache_key": fingerprint,
+        "config": config,
+        "num_special": int(num_special),
+        "gsp_prefix_len": int(gsp_prefix_len),
+        "rows": [_cache_row(row) for row in rows],
+        "warmup_row": (
+            _cache_row(warmup_row) if warmup_row is not None else None
+        ),
+    }
+    tmp_path: Optional[Path] = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(
+            f"{cache_path.name}.tmp.{os.getpid()}"
+        )
+        with open(tmp_path, "w", encoding="utf-8") as file:
+            json.dump(
+                payload,
+                file,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        os.replace(tmp_path, cache_path)
+        print(f"Input cache written: {cache_path}", flush=True)
+    except Exception as error:
+        print(
+            f"WARNING: failed to write input cache {cache_path}: {error}",
+            flush=True,
+        )
+        if tmp_path is not None:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def load_or_build_dataset(
+    args: argparse.Namespace,
+    tokenizer,
+    tokenizer_id: str,
+) -> Tuple[List[DatasetRow], int, int, Optional[DatasetRow]]:
+    if args.no_input_cache:
+        return build_dataset(args, tokenizer)
+
+    cache_path, config, fingerprint = input_cache_location(
+        args, tokenizer_id
+    )
+    if cache_path.is_file() and not args.refresh_input_cache:
+        cached = load_cached_dataset(cache_path, args, fingerprint)
+        if cached is not None:
+            rows, num_special, gsp_prefix_len, warmup_row = cached
+            # build_dataset() consumes np.random for input/output lengths
+            # before any request-rate sampling.  Consume the same draws on a
+            # cache hit so a finite --request-rate keeps the same Poisson
+            # arrival sequence as a cache miss.
+            compute_random_lens(
+                args.input_len, args.range_ratio, args.num_prompts
+            )
+            compute_random_lens(
+                args.output_len, args.range_ratio, args.num_prompts
+            )
+            print(f"Input cache hit: {cache_path}", flush=True)
+            print(
+                f"#Input tokens: {sum(row.prompt_len for row in rows)} "
+                f"(without tokenizer special tokens)",
+                flush=True,
+            )
+            print(
+                f"#Output tokens: {sum(row.output_len for row in rows)}",
+                flush=True,
+            )
+            return rows, num_special, gsp_prefix_len, warmup_row
+
+    rows, num_special, gsp_prefix_len, warmup_row = build_dataset(
+        args, tokenizer
+    )
+    save_cached_dataset(
+        cache_path,
+        config,
+        fingerprint,
+        rows,
+        num_special,
+        gsp_prefix_len,
+        warmup_row,
+    )
     return rows, num_special, gsp_prefix_len, warmup_row
 
 
@@ -2055,6 +2309,29 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "and skips special-token reservation. Aliases: --use-ids, --input-ids."
         ),
     )
+    parser.add_argument(
+        "--input-cache-dir",
+        default="temp",
+        metavar="DIR",
+        help=(
+            "Directory for cached generated prompts (measured rows + warmup "
+            "row). Cache filenames encode --input-len, --output-len, "
+            "--num-prompts, --seed, --gsp-ratio, --range-ratio, "
+            "--tokenize-prompt, --warmup-requests, corpus name and a hash of "
+            "the full generation config (including corpus content and "
+            "tokenizer)."
+        ),
+    )
+    parser.add_argument(
+        "--refresh-input-cache",
+        action="store_true",
+        help="Ignore an existing input cache and regenerate/write it.",
+    )
+    parser.add_argument(
+        "--no-input-cache",
+        action="store_true",
+        help="Disable reading and writing generated-prompt cache files.",
+    )
 
     # Load control
     parser.add_argument(
@@ -2295,8 +2572,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
 
     try:
-        rows, num_special, gsp_prefix_len, warmup_row = build_dataset(
-            args, tokenizer
+        rows, num_special, gsp_prefix_len, warmup_row = load_or_build_dataset(
+            args, tokenizer, tokenizer_id
         )
     except Exception as error:
         print(f"Failed to build dataset: {error}", file=sys.stderr)
